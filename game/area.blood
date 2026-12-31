@@ -1,0 +1,123 @@
+/// Areas: their file format, the map, and finding a way across.
+namespace game
+
+pub const W: i64 = 40
+pub const H: i64 = 24
+/// The gates in the west and east walls are three tiles wide, centered on this row.
+pub const DOOR: i64 = 12
+
+pub struct Area {
+    pub title: str
+    pub story: str
+    pub hint: str
+    pub says: Vec<str>
+    pub sky: V3
+    pub horizon: V3
+    pub sun: V3
+    pub light: V3
+    pub fog: f64
+    pub grid: Vec<u8>
+    /// Triangles waiting to go to the graphics card: the scene, creatures A to C, then the coin.
+    pub meshes: Vec<Vec<f32>>
+    /// Address of the mechanic, or 0 if this area has none.
+    pub code: u64
+    /// The mechanic's own state, kept while the player is elsewhere.
+    pub mem: world.World
+}
+
+priv fn numbers(line: str) -> Option<Vec<f64>> {
+    let out: Vec<f64> = []
+    for word in line.trim().split(" ") {
+        out.push(try { std.num.parse_f64(word)? } catch { std.Malformed { .. } => return .None })
+    }
+    .Some(out)
+}
+
+/// The file has: title, story, hint, three messages; a line of 20 numbers for the colors, fog and
+/// grass; `models N`; each model as `code loose parts` and one line per part; then `H` map rows.
+pub fn parse(text: str, index: i64) -> Option<Area> {
+    let lines = text.lines()
+    if lines.len() < 9 { return .None }
+    let .Some(c) = numbers(lines[6]) else { return .None }
+    let .Some(count) = numbers(lines[7]) else { return .None }
+    if c.len() != 20 || count.len() != 1 { return .None }
+    let at: u64 = 8
+    let models: Vec<Model> = []
+    for _i in 0..count[0].to_u64() {
+        if at >= lines.len() { return .None }
+        let .Some(head) = numbers(lines[at]) else { return .None }
+        at += 1
+        if head.len() != 3 || at + head[2].to_u64() > lines.len() { return .None }
+        let parts: Vec<Part> = []
+        for _j in 0..head[2].to_u64() {
+            let .Some(n) = numbers(lines[at]) else { return .None }
+            at += 1
+            if n.len() != 12 { return .None }
+            parts.push(Part { shape: n[0].to_u64(), at: v3(n[1], n[2], n[3]), size: v3(n[4], n[5], n[6]), yaw: n[7], color: v3(n[8], n[9], n[10]), mat: n[11] })
+        }
+        models.push(Model { code: head[0].to_u64(), loose: head[1] > 0.5, parts })
+    }
+    if lines.len() < at + H.to_u64() { return .None }
+    let grid: Vec<u8> = Vec.with_capacity(W.to_u64() * H.to_u64())
+    for r in 0..H.to_u64() {
+        if lines[at + r].len() != W.to_u64() { return .None }
+        for x in 0..W.to_u64() { grid.push(lines[at + r].byte(x)) }
+    }
+    let meshes: Vec<Vec<f32>> = [build_area(models, grid, index, v3(c[0], c[1], c[2]), v3(c[3], c[4], c[5]), c[19])]
+    let codes: [u64; 4] = [1, 2, 3, 42]
+    for i in 0..4 {
+        let mesh: Vec<f32> = []
+        for m in models { if m.code == codes[i] { mesh = build_model(m) } }
+        meshes.push(move mesh)
+    }
+    .Some(Area {
+        title: lines[0].clone(),
+        story: lines[1].clone(),
+        hint: lines[2].clone(),
+        says: [lines[3].clone(), lines[4].clone(), lines[5].clone()],
+        sky: v3(c[6], c[7], c[8]),
+        horizon: v3(c[9], c[10], c[11]),
+        sun: v3(c[12], c[13], c[14]),
+        light: v3(c[15], c[16], c[17]),
+        fog: c[18],
+        grid,
+        meshes,
+        code: 0,
+        mem: world.fresh(),
+    })
+}
+
+pub fn cell(x: i64, y: i64) -> u64 { (y * W + x).to_u64() }
+
+/// Whether a tile can be walked on. Beyond the west and east walls only the gates are open.
+pub fn open(grid: [u8], x: i64, y: i64) -> bool {
+    if y < 0 || y >= H { return false }
+    if x < 0 || x >= W { return y >= DOOR - 1 && y <= DOOR + 1 }
+    let t = grid[cell(x, y)]
+    t != '#' && t != 'T'
+}
+
+/// The first step of a shortest path to the exit, or (0, 0) if there is none.
+pub fn toward_exit(grid: [u8], x: i64, y: i64) -> (i64, i64) {
+    if x >= W - 1 && y == DOOR { return (1, 0) }
+    let seen: Vec<bool> = Vec.filled(W.to_u64() * H.to_u64(), false)
+    let queue: Vec<i64> = [DOOR * W + W - 1]
+    seen[cell(W - 1, DOOR)] = true
+    let steps: Vec<(i64, i64)> = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+    let at: u64 = 0
+    while at < queue.len() {
+        let cx = queue[at] % W
+        let cy = queue[at] / W
+        at += 1
+        for i in 0..4 {
+            let (dx, dy) = steps[i]
+            let nx = cx + dx
+            let ny = cy + dy
+            if nx < 0 || nx >= W || !open(grid, nx, ny) || seen[cell(nx, ny)] { continue }
+            if nx == x && ny == y { return (-dx, -dy) }
+            seen[cell(nx, ny)] = true
+            queue.push(ny * W + nx)
+        }
+    }
+    (0, 0)
+}

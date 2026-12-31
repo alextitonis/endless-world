@@ -1,0 +1,254 @@
+/// Turning an area into triangles: terrain, grass and everything standing on it.
+namespace game
+
+@derive(Copy)
+pub struct V3 { pub x: f64, pub y: f64, pub z: f64 }
+
+pub fn v3(x: f64, y: f64, z: f64) -> V3 { V3 { x, y, z } }
+
+/// One building block of a model. Sizes are full widths; `y` is the middle of the shape.
+@derive(Copy)
+pub struct Part {
+    pub shape: u64 // 0 box, 1 ball, 2 cone, 3 cylinder
+    pub at: V3
+    pub size: V3
+    pub yaw: f64
+    pub color: V3
+    pub mat: f64
+}
+
+pub struct Model {
+    pub code: u64 // the map character it stands for, or 1 to 3 for creatures A to C
+    pub loose: bool // turned and sized at random, so that copies do not look identical
+    pub parts: Vec<Part>
+}
+
+pub fn floor_i(v: f64) -> i64 {
+    let i = v.to_i64()
+    if v < i.to_f64() { i - 1 } else { i }
+}
+
+/// A repeatable random number from 0 to 1 for a place in the world.
+pub fn chance(x: i64, z: i64, salt: i64) -> f64 {
+    let n = ((x + 100003) * 7919 + (z + 5003) * 104729 + salt * 15485863) % 2147483647
+    // Squaring keeps neighbours unrelated; plain multiples would show up as rows of grass.
+    let a = (n * n + n * 48271 + 11) % 2147483647
+    let b = (a * a + a * 16807 + 7) % 2147483647
+    b.to_f64() / 2147483647.0
+}
+
+priv fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+priv fn blend(a: V3, b: V3, t: f64) -> V3 { v3(mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.z, b.z, t)) }
+
+priv fn noise(x: f64, z: f64, salt: i64) -> f64 {
+    let ix = floor_i(x)
+    let iz = floor_i(z)
+    let fx = x - ix.to_f64()
+    let fz = z - iz.to_f64()
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sz = fz * fz * (3.0 - 2.0 * fz)
+    mix(mix(chance(ix, iz, salt), chance(ix + 1, iz, salt), sx), mix(chance(ix, iz + 1, salt), chance(ix + 1, iz + 1, salt), sx), sz)
+}
+
+/// Ground height at a corner of the grid. `x` counts from the start of the world, so areas join up.
+priv fn corner(x: i64, z: i64) -> f64 {
+    let fx = x.to_f64()
+    let fz = z.to_f64()
+    let h = noise(fx * 0.13, fz * 0.13, 1) * 0.7 + noise(fx * 0.4, fz * 0.4, 2) * 0.14
+    // Hills rise beyond the north and south edges, and before the start of the world.
+    let out: i64 = if z < 1 { 1 - z } else if z > H - 1 { z - H + 1 } else { 0 }
+    if x < 0 && -x > out { out = -x }
+    if out == 0 { return h }
+    let d = out.to_f64()
+    h + (d * 0.32 + d * d * 0.018) * (0.45 + 1.1 * noise(fx * 0.17, fz * 0.17, 3))
+}
+
+pub fn ground(x: f64, z: f64) -> f64 {
+    let ix = floor_i(x)
+    let iz = floor_i(z)
+    let fx = x - ix.to_f64()
+    let fz = z - iz.to_f64()
+    mix(mix(corner(ix, iz), corner(ix + 1, iz), fx), mix(corner(ix, iz + 1), corner(ix + 1, iz + 1), fx), fz)
+}
+
+/// One flat triangle whose lit side faces away from `inside`.
+priv fn tri(mut out: Vec<f32>, a: V3, b: V3, c: V3, inside: V3, color: V3, mat: f64) {
+    let ux = b.x - a.x
+    let uy = b.y - a.y
+    let uz = b.z - a.z
+    let wx = c.x - a.x
+    let wy = c.y - a.y
+    let wz = c.z - a.z
+    let nx = uy * wz - uz * wy
+    let ny = uz * wx - ux * wz
+    let nz = ux * wy - uy * wx
+    let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+    if len < 0.0000001 { return }
+    let side = nx * (a.x - inside.x) + ny * (a.y - inside.y) + nz * (a.z - inside.z)
+    let k = if side < 0.0 { -1.0 / len } else { 1.0 / len }
+    let points: [V3; 3] = [a, b, c]
+    for i in 0..3 {
+        let p = points[i]
+        out.push(p.x.to_f32())
+        out.push(p.y.to_f32())
+        out.push(p.z.to_f32())
+        out.push((nx * k).to_f32())
+        out.push((ny * k).to_f32())
+        out.push((nz * k).to_f32())
+        out.push(color.x.to_f32())
+        out.push(color.y.to_f32())
+        out.push(color.z.to_f32())
+        out.push(mat.to_f32())
+    }
+}
+
+priv fn turn(p: V3, s: f64, c: f64) -> V3 { v3(p.x * c - p.z * s, p.y, p.x * s + p.z * c) }
+
+/// Where a part goes: its own turn, then the model's turn, scale and position.
+@derive(Copy)
+priv struct Pose { p: Part, base: V3, scale: f64, s1: f64, c1: f64, s2: f64, c2: f64 }
+
+priv fn place(o: Pose, x: f64, y: f64, z: f64) -> V3 {
+    let q = turn(v3(x * o.p.size.x, y * o.p.size.y, z * o.p.size.z), o.s1, o.c1)
+    let r = turn(v3(q.x + o.p.at.x, q.y + o.p.at.y, q.z + o.p.at.z), o.s2, o.c2)
+    v3(r.x * o.scale + o.base.x, r.y * o.scale + o.base.y, r.z * o.scale + o.base.z)
+}
+
+/// Adds one part, turned by `yaw`, scaled by `scale` and moved to `base`.
+priv fn part(mut out: Vec<f32>, p: Part, base: V3, yaw: f64, scale: f64) {
+    let (s1, c1) = std.f64.sin_cos(p.yaw)
+    let (s2, c2) = std.f64.sin_cos(yaw)
+    let o = Pose { p, base, scale, s1, c1, s2, c2 }
+    let mid = place(o, 0.0, 0.0, 0.0)
+    if p.shape == 0 {
+        let q: Vec<V3> = []
+        for i in 0..8 {
+            let x: f64 = if i % 2 == 0 { -0.5 } else { 0.5 }
+            let y: f64 = if i / 2 % 2 == 0 { -0.5 } else { 0.5 }
+            let z: f64 = if i / 4 == 0 { -0.5 } else { 0.5 }
+            q.push(place(o, x, y, z))
+        }
+        let faces: [(u64, u64, u64, u64); 6] = [(0, 1, 3, 2), (4, 5, 7, 6), (0, 1, 5, 4), (2, 3, 7, 6), (0, 2, 6, 4), (1, 3, 7, 5)]
+        for f in 0..6 {
+            let (a, b, c, d) = faces[f]
+            tri(mut out, q[a], q[b], q[c], mid, p.color, p.mat)
+            tri(mut out, q[a], q[c], q[d], mid, p.color, p.mat)
+        }
+        return
+    }
+    let n: u64 = 9
+    // The outline from bottom to top, as (radius, height) pairs, spun around the middle.
+    let rings: Vec<(f64, f64)> = []
+    if p.shape == 1 {
+        for i in 0..7 {
+            let (s, c) = std.f64.sin_cos(i.to_f64() * 0.5235987755982988)
+            rings.push((s * 0.5, -c * 0.5))
+        }
+    } else if p.shape == 2 {
+        rings = [(0.0, -0.5), (0.5, -0.5), (0.0, 0.5)]
+    } else {
+        rings = [(0.0, -0.5), (0.5, -0.5), (0.5, 0.5), (0.0, 0.5)]
+    }
+    for i in 0..rings.len() - 1 {
+        let (r0, y0) = rings[i]
+        let (r1, y1) = rings[i + 1]
+        for j in 0..n {
+            let (s, c) = std.f64.sin_cos(j.to_f64() * 6.283185307179586 / n.to_f64())
+            let (t, d) = std.f64.sin_cos((j + 1).to_f64() * 6.283185307179586 / n.to_f64())
+            let a = place(o, r0 * c, y0, r0 * s)
+            let b = place(o, r0 * d, y0, r0 * t)
+            let e = place(o, r1 * c, y1, r1 * s)
+            let f = place(o, r1 * d, y1, r1 * t)
+            tri(mut out, a, b, f, mid, p.color, p.mat)
+            tri(mut out, a, f, e, mid, p.color, p.mat)
+        }
+    }
+}
+
+pub fn build_model(m: Model) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for p in m.parts { part(mut out, p, v3(0.0, 0.0, 0.0), 0.0, 1.0) }
+    out
+}
+
+priv fn stand(mut out: Vec<f32>, m: Model, x: f64, z: f64, first: i64, salt: i64, scale: f64) {
+    let gx = floor_i(x) + first
+    let gz = floor_i(z)
+    let yaw: f64 = if m.loose { chance(gx, gz, salt) * 6.28 } else { 0.0 }
+    let size: f64 = if m.loose { scale * (0.8 + 0.45 * chance(gx, gz, salt + 1)) } else { scale }
+    let base = v3(x, ground(x + first.to_f64(), z), z)
+    for p in m.parts { part(mut out, p, base, yaw, size) }
+}
+
+const HILLS: i64 = 16
+const FULL_MESH: u64 = 9000000
+
+/// Everything in an area that does not move. x runs from 0 to `W` within the area.
+pub fn build_area(models: [Model], grid: [u8], index: i64, low: V3, high: V3, grass: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(2000000)
+    let first = index * W
+    let west: i64 = if index == 0 { -HILLS } else { 0 }
+    let below = v3(0.0, -1000.0, 0.0)
+    for z in -HILLS..H + HILLS {
+        for x in west..W {
+            let gx = x + first
+            let x0 = x.to_f64()
+            let z0 = z.to_f64()
+            let a = v3(x0, corner(gx, z), z0)
+            let b = v3(x0 + 1.0, corner(gx + 1, z), z0)
+            let c = v3(x0 + 1.0, corner(gx + 1, z + 1), z0 + 1.0)
+            let d = v3(x0, corner(gx, z + 1), z0 + 1.0)
+            let t = noise(gx.to_f64() * 0.22, z0 * 0.22, 5)
+            tri(mut out, a, b, c, below, blend(low, high, t * 0.8 + chance(gx, z, 6) * 0.2), 0.0)
+            tri(mut out, a, c, d, below, blend(low, high, t * 0.8 + chance(gx, z, 7) * 0.2), 0.0)
+
+            let inside = x >= 0 && z >= 0 && z < H
+            let code: u64 = if inside { grid[cell(x, z)].to_u64() } else { 0 }
+            // Tufts of grass on open ground.
+            if !inside || code == '.' || code == ',' {
+                let patch = noise(gx.to_f64() * 0.3, z0 * 0.3, 8)
+                for kk in 0..14 {
+                    let k: i64 = kk.to_i64()
+                    if chance(gx, z, 20 + k) > grass * patch * 1.6 { continue }
+                    let px = x0 + chance(gx, z, 34 + k)
+                    let pz = z0 + chance(gx, z, 48 + k)
+                    let py = ground(px + first.to_f64(), pz)
+                    for ll in 0..5 {
+                        let l: i64 = ll.to_i64()
+                        let (s, e) = std.f64.sin_cos(chance(gx, z, 100 + k * 5 + l) * 6.28)
+                        let tall = 0.07 + 0.13 * chance(gx, z, 200 + k * 5 + l)
+                        let tint = blend(high, v3(high.x * 1.25 + 0.02, high.y * 1.25 + 0.02, high.z * 1.25), chance(gx, z, 300 + k * 5 + l))
+                        tri(mut out, v3(px - e * 0.014, py - 0.02, pz - s * 0.014), v3(px + e * 0.014, py - 0.02, pz + s * 0.014), v3(px + s * 0.06, py + tall, pz - e * 0.06), v3(px, py - 1.0, pz), tint, 1.0)
+                    }
+                }
+            }
+            if out.len() > FULL_MESH { continue }
+            if inside {
+                if code == '*' { continue } // coins move, so the game draws them itself
+                for m in models {
+                    if m.code == code { stand(mut out, m, x0 + 0.5, z0 + 0.5, first, 60, 1.0) }
+                }
+            } else {
+                // Woods and rocks on the hills, thicker near the edge.
+                let near = z >= -3 && z < H + 3
+                let roll = chance(gx, z, 70)
+                let want: u64 = if roll < 0.12 || (near && roll < 0.3) { 'T' } else if roll > 0.93 { '#' } else { 0 }
+                if want == 0 { continue }
+                for m in models {
+                    if m.code == want { stand(mut out, m, x0 + chance(gx, z, 71), z0 + chance(gx, z, 72), first, 73, 1.35) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A tall curtain of mist across the whole valley, shown where the world has not formed yet.
+pub fn build_mist(color: V3) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..3 {
+        let p = Part { shape: 0, at: v3(0.3 + i.to_f64() * 0.8, 4.0, H.to_f64() / 2.0), size: v3(0.02, 14.0, H.to_f64() + 34.0), yaw: 0.0, color, mat: 4.0 }
+        part(mut out, p, v3(0.0, 0.0, 0.0), 0.0, 1.0)
+    }
+    out
+}

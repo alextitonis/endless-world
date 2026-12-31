@@ -1,0 +1,484 @@
+/// The game: walking, creatures, mechanics and the camera. It never waits for the AI.
+namespace game
+
+const MAX_HP: i64 = 20
+const TRIAL_TICKS: u64 = 40
+const TICK: f64 = 0.05
+const EYE: f64 = 0.72
+const RADIUS: f64 = 0.24
+
+@repr(transparent)
+@derive(Copy)
+priv struct WinPtr { priv raw: u64 }
+
+pub shareable extern service Win {
+    priv fn load(path: std.ffi.CStr, reserved: Option<WinPtr>, flags: u32) -> Option<WinPtr> = "LoadLibraryExA";
+    priv fn symbol(module: Option<WinPtr>, name: std.ffi.CStr) -> Option<WinPtr> = "GetProcAddress";
+    @indirect priv fn call_abi(fp: u64) -> u32;
+    @indirect priv fn call_tick(fp: u64, mut w: world.World) -> i32;
+}
+
+@repr(C)
+@derive(Copy)
+priv struct View {
+    eye: [f32; 3], yaw: f32, pitch: f32, time: f32, fov: f32, fog: f32
+    sky: [f32; 3], horizon: [f32; 3], sun: [f32; 3], light: [f32; 3]
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Input { quit: i32, forward: i32, side: i32, run: i32, jump: i32, focused: i32, width: i32, height: i32, turn: f32, tilt: f32 }
+
+pub extern service Gfx {
+    priv fn open_window(width: i32, height: i32, hide: i32) -> i32 = "gfx_open";
+    priv fn poll(mut input: Input) = "gfx_poll";
+    priv fn mesh(slot: i32, data: [f32]) = "gfx_mesh";
+    priv fn draw(slot: i32, x: f32, y: f32, z: f32, yaw: f32, scale: f32) = "gfx_draw";
+    priv fn rect(x: f32, y: f32, w: f32, h: f32, r: f32, g: f32, b: f32, a: f32) = "gfx_rect";
+    priv fn text(s: [u8], x: f32, y: f32, size: f32, align: i32, r: f32, g: f32, b: f32, a: f32) = "gfx_text";
+    priv fn present(view: View) = "gfx_present";
+    priv fn save(path: std.ffi.CStr) -> i32 = "gfx_save";
+    priv fn close_window() = "gfx_close";
+}
+
+priv fn raw(p: Option<WinPtr>) -> u64 {
+    if p is .Some(v) { v.raw } else { 0 }
+}
+
+// Loading. Modules are never unloaded: unloading one that crashed would crash the game at exit.
+
+/// The address of a module's mechanic, or 0 if it cannot be used.
+priv fn load_code(path: str) -> u64 needs { Win } {
+    provide { std.mem.Arena } {
+        let cpath = try { std.ffi.CStr.from_str(path)? } catch {
+            std.Malformed { .. } => return 0
+        }
+        let module = Win.load(cpath, .None, 0)
+        if raw(module) == 0 { return 0 }
+        let abi = raw(Win.symbol(module, c"mod_abi"))
+        let tick = raw(Win.symbol(module, c"mod_tick"))
+        if abi == 0 || tick == 0 || Win.call_abi(abi) != world.ABI { return 0 }
+        let w = world.fresh()
+        for _i in 0..TRIAL_TICKS {
+            if Win.call_tick(tick, mut w) != 1 { return 0 }
+            w.tick += 1
+            w.area_ticks += 1
+        }
+        tick
+    }
+}
+
+/// Background task: loads each area in order and builds its triangles, until the game stops. The
+/// director writes the area file last, so an area file means everything is ready.
+priv fn watch(dir: str, stop: std.sync.Atomic<bool>, out: std.sync.Channel<Area>) needs { Win, std.sys.Fs, std.tasks.Tasks } {
+    let next: u64 = 0
+    while !stop.load(.Acquire) {
+        let text = try { std.sys.Fs.read_text("$dir\\area_$next.txt")? } catch {
+            std.sys.IoError { .. } => ""
+            std.Malformed { .. } => ""
+        }
+        if text.len() > 0 && parse(text, next.to_i64()) is .Some(area) {
+            area.code = load_code("$dir\\mod_$next.dll")
+            let _ = out.try_send(move area)
+            next += 1
+        } else {
+            std.tasks.sleep(std.time.millis(50)) catch { std.tasks.Cancelled {} => return }
+        }
+    }
+}
+
+// Small helpers.
+
+priv fn near(a: f64, b: f64, most: f64) -> f64 {
+    if b > a + most { a + most } else if b < a - most { a - most } else { b }
+}
+
+priv fn mix3(a: V3, b: V3, t: f64) -> V3 { v3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t) }
+priv fn floats(v: V3) -> [f32; 3] { [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()] }
+
+/// The direction from west (0) towards south (positive), as the camera measures it.
+priv fn heading(x: f64, z: f64) -> f64 {
+    let best: f64 = 0.0
+    let score: f64 = -2.0
+    let len = std.f64.sqrt(x * x + z * z)
+    if len < 0.00001 { return 0.0 }
+    for i in 0..64 {
+        let a = i.to_f64() * 6.283185307179586 / 64.0
+        let (s, c) = std.f64.sin_cos(a)
+        let d = (x * c + z * s) / len
+        if d > score { score = d; best = a }
+    }
+    best
+}
+
+/// A creature's drawn place: it glides after the tile the mechanic put it on.
+@derive(Copy)
+priv struct Glide { x: f64, z: f64, yaw: f64, shown: bool }
+
+priv fn glide(g: Glide, tx: i64, tz: i64, dt: f64) -> Glide {
+    if tx < 0 || tz < 0 || tx >= W || tz >= H { return Glide { x: 0.0, z: 0.0, yaw: g.yaw, shown: false } }
+    let x = tx.to_f64() + 0.5
+    let z = tz.to_f64() + 0.5
+    let dx = x - g.x
+    let dz = z - g.z
+    let far = std.f64.sqrt(dx * dx + dz * dz)
+    if !g.shown || far > 7.0 { return Glide { x, z, yaw: g.yaw, shown: true } }
+    if far < 0.02 { return Glide { x, z, yaw: g.yaw, shown: true } }
+    let k = std.num.min(1.0, dt * 6.0)
+    let turn = heading(dx, dz) - g.yaw
+    while turn > 3.14159 { turn -= 6.28318 }
+    while turn < -3.14159 { turn += 6.28318 }
+    Glide { x: g.x + dx * k, z: g.z + dz * k, yaw: g.yaw + turn * k, shown: true }
+}
+
+/// Whether the player's body fits at a point.
+priv fn fits(grid: [u8], x: f64, z: f64) -> bool {
+    open(grid, floor_i(x - RADIUS), floor_i(z - RADIUS)) && open(grid, floor_i(x + RADIUS), floor_i(z - RADIUS))
+        && open(grid, floor_i(x - RADIUS), floor_i(z + RADIUS)) && open(grid, floor_i(x + RADIUS), floor_i(z + RADIUS))
+}
+
+/// Tells the director where the player is, so it can stay ahead and remember what happened.
+priv fn report(dir: str, index: u64, w: world.World, falls: u64) needs { std.sys.Fs } {
+    std.sys.write_text("$dir\\player.txt", "$index ${w.gold} ${w.hp} $falls\n") catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn enter(a: Area, from: world.World) -> world.World {
+    let w = a.mem
+    w.tick = from.tick
+    w.rng = from.rng
+    w.hp = from.hp
+    w.gold = from.gold
+    w
+}
+
+priv fn shoot(path: str) needs { Gfx } {
+    provide { std.mem.Arena } {
+        let p = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return }
+        let _ = Gfx.save(p)
+    }
+}
+
+// Mesh slots: 0 is mist, and each area has five: the scene, creatures A to C, and the coin.
+priv fn slot(area: u64, which: u64) -> i32 { (1 + area * 5 + which).to_i32() }
+
+/// `auto` > 0 plays by itself without a window: it walks through that many areas, taking pictures.
+priv fn play(dir: str, loaded: std.sync.Channel<Area>, auto: u64) needs { Win, Gfx, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let areas: Vec<Area> = []
+    let index: u64 = 0
+    let w = world.fresh()
+    w.rng = std.perf.now_ns() % 2147483646 + 1
+    let px: f64 = 0.8
+    let pz: f64 = DOOR.to_f64() + 0.5
+    let height: f64 = 0.0
+    let rise: f64 = 0.0
+    let yaw: f64 = 0.0
+    let pitch: f64 = 0.0
+    let step: f64 = 0.0
+    let push_x: f64 = 0.0
+    let push_z: f64 = 0.0
+    let none = Glide { x: 0.0, z: 0.0, yaw: 0.0, shown: false }
+    let who: [Glide; 3] = [none, none, none]
+    let falls: u64 = 0
+    let message: str = ""
+    let message_left: f64 = 0.0
+    let since_enter: f64 = 0.0
+    let hurt: f64 = 0.0
+    let owed: f64 = 0.0
+    let time: f64 = 0.0
+    let sky = v3(0.2, 0.4, 0.75)
+    let horizon = v3(0.65, 0.75, 0.85)
+    let sun = v3(1.0, 0.9, 0.7)
+    let light = v3(1.0, 0.95, 0.85)
+    let fog: f64 = 0.02
+    let input = Input { quit: 0, forward: 0, side: 0, run: 0, jump: 0, focused: 0, width: 0, height: 0, turn: 0.0, tilt: 0.0 }
+    let last = std.perf.now_ns()
+    let frames: u64 = 0
+    let busy: u64 = 0
+    let worst: u64 = 0
+    let shots: u64 = 0
+    Gfx.mesh(0, build_mist(v3(0.75, 0.82, 0.95)))
+
+    loop {
+        let began = std.perf.now_ns()
+        let dt = std.num.min((began - last).to_f64() / 1000000000.0, 0.1)
+        last = began
+        if auto > 0 { dt = 0.033 }
+        time += dt
+        Gfx.poll(mut input)
+        if input.quit != 0 { break }
+        let wide = input.width.to_f64()
+        let tall = input.height.to_f64()
+
+        if loaded.try_recv() is .Ok(a) {
+            for i in 0..5 { Gfx.mesh(slot(areas.len(), i), a.meshes[i]) }
+            a.meshes = []
+            if auto > 0 { std.sys.Stdio.write_out("LOADED ${areas.len()} mechanic=${a.code != 0} title=${a.title}\n")? }
+            areas.push(move a)
+            if areas.len() == 1 { report(dir, 0, w, falls) }
+        }
+
+        if areas.len() == 0 {
+            Gfx.text("The world is waking...", (wide * 0.5).to_f32(), (tall * 0.45).to_f32(), (tall * 0.06).to_f32(), 1, 1.0, 1.0, 1.0, 0.9)
+            Gfx.present(View { eye: [0.0, 1.0, 0.0], yaw: 0.0, pitch: 0.25, time: time.to_f32(), fov: 1.15, fog: 0.02, sky: floats(sky), horizon: floats(horizon), sun: floats(sun), light: floats(light) })
+            if auto > 0 { std.time.sleep(std.time.millis(20)) }
+            if time > 240.0 {
+                std.sys.Stdio.eprintln("The first area never arrived. See director.log.")
+                break
+            }
+            continue
+        }
+
+        // Looking and walking.
+        yaw += input.turn.to_f64() * 0.0022
+        pitch = std.num.clamp(pitch - input.tilt.to_f64() * 0.0022, -1.45, 1.45)
+        let ahead = input.forward.to_f64()
+        let side = input.side.to_f64()
+        if auto > 0 {
+            // Look around for two seconds in each area, then head for the gate.
+            let tx = floor_i(px)
+            let tz = floor_i(pz)
+            let way: (i64, i64) = (1, 0)
+            if tx < W && tx >= 0 { way = toward_exit(areas[index].grid, tx, tz) }
+            let (ax, az) = way
+            let want = heading((tx + ax).to_f64() + 0.5 - px, (tz + az).to_f64() + 0.5 - pz)
+            if w.area_ticks > 40 { yaw = want; ahead = 1.0 } else { yaw = 0.0 }
+        }
+        let (s, c) = std.f64.sin_cos(yaw)
+        let vx = c * ahead - s * side
+        let vz = s * ahead + c * side
+        let len = std.f64.sqrt(vx * vx + vz * vz)
+        let walking = len > 0.01
+        if walking {
+            let speed: f64 = if input.run != 0 { 5.2 } else { 3.0 }
+            vx = vx / len * speed * dt
+            vz = vz / len * speed * dt
+            step += speed * dt
+        }
+        let grid = areas[index].grid
+        // A mechanic's push, spread over a few frames.
+        let sx = std.num.clamp(push_x, -9.0 * dt, 9.0 * dt)
+        let sz = std.num.clamp(push_z, -9.0 * dt, 9.0 * dt)
+        push_x -= sx
+        push_z -= sz
+        if fits(grid, px + vx + sx, pz) { px += vx + sx } else { push_x = 0.0 }
+        if fits(grid, px, pz + vz + sz) { pz += vz + sz } else { push_z = 0.0 }
+        if height <= 0.0 && input.jump != 0 { rise = 3.1 }
+        rise -= 9.0 * dt
+        height = std.num.max(0.0, height + rise * dt)
+        if height == 0.0 { rise = 0.0 }
+
+        // Through the gates.
+        if px >= W.to_f64() {
+            if index + 1 < areas.len() {
+                areas[index].mem = w
+                index += 1
+                px -= W.to_f64()
+                w = enter(areas[index], w)
+                for i in 0..3 { who[i] = none }
+                since_enter = 0.0
+                message_left = 0.0
+                shots = 0
+                report(dir, index, w, falls)
+                if auto > 0 { std.sys.Stdio.write_out("ENTER $index time=${time.to_u64()}s hp=${w.hp} gold=${w.gold}\n")? }
+                if auto > 0 && index >= auto { break }
+            } else {
+                px = W.to_f64() - 0.01
+                message = "Beyond the mist the world is still forming. Wait a moment..."
+                message_left = 1.0
+            }
+        } else if px < 0.0 {
+            if index > 0 {
+                areas[index].mem = w
+                index -= 1
+                px += W.to_f64()
+                w = enter(areas[index], w)
+                for i in 0..3 { who[i] = none }
+                since_enter = 0.0
+                message_left = 0.0
+                report(dir, index, w, falls)
+            } else { px = 0.0 }
+        }
+
+        // The world's clock: 20 steps a second, however fast the screen is.
+        owed += dt
+        while owed >= TICK {
+            owed -= TICK
+            let tx = std.num.clamp(floor_i(px), 0, W - 1)
+            let tz = std.num.clamp(floor_i(pz), 0, H - 1)
+            let here = cell(tx, tz)
+            if areas[index].grid[here] == '*' {
+                areas[index].grid[here] = '.'
+                w.gold += 1
+            }
+            w.x = tx
+            w.y = tz
+            w.moved = if walking { 1 } else { 0 }
+            w.tile = areas[index].grid[here].to_i64()
+            w.rng = w.rng * 48271 % 2147483647
+            w.say = 0
+            if areas[index].code != 0 {
+                let before = w
+                if Win.call_tick(areas[index].code, mut w) == 1 {
+                    // The game, not the mechanic, has the last word on what is possible.
+                    w.tick = before.tick
+                    w.area_ticks = before.area_ticks
+                    w.rng = before.rng
+                    if w.x != tx || w.y != tz {
+                        push_x = std.num.clamp(w.x - tx, -40, 40).to_f64()
+                        push_z = std.num.clamp(w.y - tz, -40, 40).to_f64()
+                    }
+                    w.hp = std.num.clamp(w.hp, 0, MAX_HP)
+                    if w.gold < 0 { w.gold = 0 }
+                    if w.hp < before.hp { hurt = 1.0 }
+                } else {
+                    w = before
+                    areas[index].code = 0
+                    message = "The strange force in this place flickers out."
+                    message_left = 4.0
+                    if auto > 0 { std.sys.Stdio.write_out("CRASHED $index\n")? }
+                }
+            }
+            if w.say >= 1 && w.say <= 3 {
+                message = areas[index].says[(w.say - 1).to_u64()].clone()
+                message_left = 3.5
+            }
+            if w.hp <= 0 {
+                falls += 1
+                w.hp = MAX_HP
+                w.gold = w.gold / 2
+                px = 0.8
+                pz = DOOR.to_f64() + 0.5
+                push_x = 0.0
+                push_z = 0.0
+                yaw = 0.0
+                message = "You fall. You wake at the gate, with half your gold."
+                message_left = 5.0
+                report(dir, index, w, falls)
+                if auto > 0 { std.sys.Stdio.write_out("FELL $index\n")? }
+            }
+            w.tick += 1
+            w.area_ticks += 1
+        }
+        since_enter += dt
+        message_left -= dt
+        hurt = std.num.max(0.0, hurt - dt * 2.0)
+
+        // Colors drift from one area's to the next.
+        let a = areas[index]
+        let k = std.num.min(1.0, dt * 0.9)
+        if index == 0 && time < 0.5 || auto > 0 && since_enter < 0.1 { k = 1.0 }
+        sky = mix3(sky, a.sky, k)
+        horizon = mix3(horizon, a.horizon, k)
+        sun = mix3(sun, a.sun, k)
+        light = mix3(light, a.light, k)
+        fog += (a.fog - fog) * k
+
+        // Drawing.
+        let origin = index.to_f64() * W.to_f64()
+        let from: u64 = if index > 0 { index - 1 } else { 0 }
+        for i in from..std.num.min(index + 2, areas.len()) {
+            let ox = i.to_f64() * W.to_f64()
+            Gfx.draw(slot(i, 0), ox.to_f32(), 0.0, 0.0, 0.0, 1.0)
+            for x in 0..W {
+                for z in 0..H {
+                    if areas[i].grid[cell(x, z)] != '*' { continue }
+                    let wx = ox + x.to_f64() + 0.5
+                    let wz = z.to_f64() + 0.5
+                    let (bob, _b) = std.f64.sin_cos(time * 2.0 + wx)
+                    Gfx.draw(slot(i, 4), wx.to_f32(), (ground(wx, wz) + 0.32 + bob * 0.05).to_f32(), wz.to_f32(), (time * 2.0 + wx).to_f32(), 1.0)
+                }
+            }
+        }
+        if index + 1 >= areas.len() { Gfx.draw(0, (origin + W.to_f64()).to_f32(), 0.0, 0.0, 0.0, 1.0) }
+        who[0] = glide(who[0], w.a_x, w.a_y, dt)
+        who[1] = glide(who[1], w.b_x, w.b_y, dt)
+        who[2] = glide(who[2], w.c_x, w.c_y, dt)
+        for i in 0..3 {
+            if !who[i].shown { continue }
+            let g = who[i]
+            let wx = origin + g.x
+            let (bob, _b) = std.f64.sin_cos(time * 5.0 + i.to_f64() * 2.0)
+            Gfx.draw(slot(index, i + 1), wx.to_f32(), (ground(wx, g.z) + 0.02 + bob * 0.02).to_f32(), g.z.to_f32(), g.yaw.to_f32(), 1.0)
+        }
+
+        // Heads-up display.
+        let u = tall / 1000.0
+        let bar = 260.0 * u
+        Gfx.rect((30.0 * u).to_f32(), (32.0 * u).to_f32(), (bar + 6.0 * u).to_f32(), (24.0 * u).to_f32(), 0.0, 0.0, 0.0, 0.45)
+        Gfx.rect((33.0 * u).to_f32(), (35.0 * u).to_f32(), (bar * w.hp.to_f64() / MAX_HP.to_f64()).to_f32(), (18.0 * u).to_f32(), 0.85, 0.22, 0.2, 0.95)
+        Gfx.text("${w.gold} gold", (30.0 * u).to_f32(), (62.0 * u).to_f32(), (38.0 * u).to_f32(), 0, 1.0, 0.85, 0.35, 1.0)
+        Gfx.text(a.hint, (wide * 0.5).to_f32(), (tall - 56.0 * u).to_f32(), (32.0 * u).to_f32(), 1, 1.0, 1.0, 1.0, 0.8)
+        if message_left > 0.0 {
+            Gfx.text(message, (wide * 0.5).to_f32(), (tall * 0.7).to_f32(), (46.0 * u).to_f32(), 1, 1.0, 0.92, 0.7, std.num.min(1.0, message_left).to_f32())
+        }
+        if since_enter < 7.0 {
+            let fade = std.num.min(std.num.min(1.0, since_enter), 7.0 - since_enter).to_f32()
+            Gfx.text(a.title, (wide * 0.5).to_f32(), (tall * 0.17).to_f32(), (92.0 * u).to_f32(), 1, 1.0, 1.0, 1.0, fade)
+            Gfx.text(a.story, (wide * 0.5).to_f32(), (tall * 0.27).to_f32(), (38.0 * u).to_f32(), 1, 1.0, 1.0, 1.0, fade)
+        }
+        if index == 0 && time < 14.0 {
+            Gfx.text("WASD to walk, mouse to look, Shift to run, Space to jump, Esc to quit", (wide * 0.5).to_f32(), (30.0 * u).to_f32(), (30.0 * u).to_f32(), 1, 1.0, 1.0, 1.0, 0.75)
+        }
+        if hurt > 0.0 { Gfx.rect(0.0, 0.0, wide.to_f32(), tall.to_f32(), 0.8, 0.05, 0.05, (hurt * 0.3).to_f32()) }
+
+        let ex = origin + px
+        let (sway, _b) = std.f64.sin_cos(step * 5.0)
+        let eye = v3(ex, ground(ex, pz) + EYE + height + sway * 0.018, pz)
+        Gfx.present(View { eye: floats(eye), yaw: yaw.to_f32(), pitch: pitch.to_f32(), time: time.to_f32(), fov: 1.15, fog: fog.to_f32(), sky: floats(sky), horizon: floats(horizon), sun: floats(sun), light: floats(light) })
+
+        let spent = std.perf.now_ns() - began
+        frames += 1
+        busy += spent
+        if frames > 5 && spent > worst { worst = spent }
+        if auto > 0 {
+            let due = shots == 0 && since_enter > 1.8 || shots == 1 && px > 13.0 || shots == 2 && px > 26.0
+            if due { shoot("$dir\\shot_${index}_$shots.bmp"); shots += 1 }
+            if w.area_ticks > 4000 {
+                std.sys.Stdio.write_out("STUCK $index x=${w.x} y=${w.y}\n")?
+                break
+            }
+            // Nearer real time while waiting for the next area to exist.
+            std.time.sleep(std.time.millis(if index + 1 < areas.len() { 2 } else { 25 }))
+        }
+    }
+    Gfx.close_window()
+    std.sys.Stdio.write_out("DONE area=$index hp=${w.hp} gold=${w.gold} falls=$falls frames=$frames average_ms=${busy / std.num.max(frames, 1) / 1000000} worst_ms=${worst / 1000000}\n")?
+}
+
+priv fn run(dir: str, auto: u64) needs { Win, Gfx, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new<bool>(false)
+    let loaded = std.sync.Channel.new<Area>(0)
+    defer std.sync.Channel.release(move loaded)
+    scope {
+        let watcher = fork { watch(dir, stop, loaded) }
+        defer std.tasks.Task.join_ok(move watcher)
+        defer stop.store(true, .Release)
+        play(dir, loaded, auto)?
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, Win, Gfx } {
+            let args = std.os.args()
+            if args.len() != 1 && args.len() != 2 {
+                std.sys.Stdio.eprintln("usage: game <session folder> [areas to walk through by itself]")
+                return 2
+            }
+            let auto: u64 = 0
+            if args.len() == 2 {
+                auto = try { std.num.parse_u64(args[1])? } catch {
+                    std.Malformed { .. } => return 2
+                    std.Overflow { .. } => return 2
+                }
+            }
+            let failed = if auto > 0 { Gfx.open_window(1280, 720, 1) } else { Gfx.open_window(0, 0, 0) }
+            if failed != 0 {
+                std.sys.Stdio.eprintln("Could not start 3D graphics (step $failed).")
+                return 3
+            }
+            run(args[0], auto)?
+        }
+    }
+    0
+}

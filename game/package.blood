@@ -1,0 +1,14 @@
+Package {
+    name: "game"
+    entry: "game.main"
+    deps: [Dep { name: "world", caps: [] }]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
+    ffi: Ffi {
+        symbols: ["LoadLibraryExA", "GetProcAddress", "gfx_*", "@indirect"]
+        windows: Link {
+            c_sources: ["gfx.c"]
+            c_flags: ["-std=c23", "-O2", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: ["opengl32", "gdi32", "user32"]
+        }
+    }
+}

@@ -1,0 +1,8 @@
+.blood/
+out/
+__pycache__/
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb

@@ -1,0 +1,29 @@
+namespace game
+
+test "walks around walls and reports a dead end" {
+    let grid: Vec<u8> = Vec.filled(W.to_u64() * H.to_u64(), '.')
+    assert toward_exit(grid, 0, DOOR) == (1, 0)
+    assert toward_exit(grid, W - 1, 0) == (0, 1)
+    grid[cell(1, DOOR)] = '#'
+    assert toward_exit(grid, 0, DOOR) != (1, 0) && toward_exit(grid, 0, DOOR) != (0, 0)
+    grid[cell(0, DOOR - 1)] = '#'
+    grid[cell(0, DOOR + 1)] = 'T'
+    assert toward_exit(grid, 0, DOOR) == (0, 0)
+}
+
+test "a small area parses, and a damaged one does not" {
+    let s = "Title\nStory\nHint\none\ntwo\nthree\n.2 .4 .1 .3 .5 .2 .2 .4 .8 .7 .8 .9 1 .9 .7 1 1 .9 .02 0\n1\n84 1 2\n3 0 .5 0 .2 1 .2 0 .4 .3 .2 0\n2 0 1.5 0 1 1.5 1 0 .2 .5 .2 1\n"
+    let row: str = ""
+    for _i in 0..W { row.push(".") }
+    let short = s.clone()
+    for _i in 0..H - 1 { s.push("$row\n"); short.push("$row\n") }
+    s.push("$row\n")
+    let .Some(a) = parse(s, 0) else { assert false; return }
+    assert a.title == "Title" && a.says[2] == "three"
+    assert a.meshes[0].len() > 30000 && a.meshes[0].len() % 30 == 0 && a.meshes[1].len() == 0
+    assert parse(short, 0) is .None
+}
+
+test "ground joins up between areas" {
+    assert std.num.max(ground(40.0, 5.5), ground(39.9999, 5.5)) - std.num.min(ground(40.0, 5.5), ground(39.9999, 5.5)) < 0.01
+}

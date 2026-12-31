@@ -1,0 +1,41 @@
+/// What a mechanic sees and may change, once per tick (20 ticks per second).
+namespace world
+
+/// Bump this whenever `World` changes shape, so modules built for the old shape are refused.
+pub const ABI: u32 = 3
+
+@repr(C)
+@derive(Copy)
+pub struct World {
+    // Read-only for mechanics.
+    pub tick: u64 // ticks since the game began
+    pub area_ticks: u64 // ticks the player has spent in this area
+    pub rng: u64 // a new random number every tick, 0 to 2147483646
+    pub moved: i64 // 1 while the player is walking, else 0
+    pub tile: i64 // character code of the map tile under the player
+    // Mechanics may change these.
+    pub x: i64 // player column, 0 (west) to 39 (east). Changing x or y pushes the player that way.
+    pub y: i64 // player row, 0 (north) to 23 (south)
+    pub hp: i64 // 0 to 20; at 0 the player falls and wakes at the entrance
+    pub gold: i64 // never below 0
+    pub a_x: i64 // creature A: column and row, or -1 to hide it. It glides between tiles.
+    pub a_y: i64
+    pub b_x: i64 // creature B
+    pub b_y: i64
+    pub c_x: i64 // creature C
+    pub c_y: i64
+    pub say: i64 // set to 1, 2 or 3 to show that message; reset to 0 every tick
+    pub m0: i64 // memory for the mechanic, kept between ticks and visits; starts at 0
+    pub m1: i64
+    pub m2: i64
+    pub m3: i64
+    pub m4: i64
+    pub m5: i64
+}
+
+pub fn fresh() -> World {
+    World {
+        tick: 0, area_ticks: 0, rng: 1, moved: 0, tile: 46, x: 0, y: 12, hp: 20, gold: 0,
+        a_x: -1, a_y: -1, b_x: -1, b_y: -1, c_x: -1, c_y: -1, say: 0, m0: 0, m1: 0, m2: 0, m3: 0, m4: 0, m5: 0,
+    }
+}
